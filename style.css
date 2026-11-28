@@ -1,0 +1,10 @@
+.kaku-sync-dialog { text-align: left; }
+.kaku-sync-dialog h3 { margin: 0 0 6px; }
+.kaku-sync-note { font-size: 0.9em; opacity: 0.8; margin: 0 0 10px; }
+.kaku-sync-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--SmartThemeBorderColor, #444); }
+.kaku-sync-row img { width: 48px; height: 48px; object-fit: cover; border-radius: 8px; flex: none; }
+.kaku-sync-row .kaku-sync-main { flex: 1; min-width: 0; }
+.kaku-sync-row .kaku-sync-name { font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kaku-sync-row .kaku-sync-desc { font-size: 0.85em; opacity: 0.75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kaku-sync-row select { max-width: 10em; }
+.kaku-sync-settings .kaku-sync-status { font-size: 0.9em; opacity: 0.8; margin-top: 6px; white-space: pre-wrap; }
