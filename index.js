@@ -1,7 +1,7 @@
 // 克克卡库同步：接收卡库通过系统分享发来的 User 设定（persona）PNG。
 // 卡库文件格式：文件名 kaku_persona_*.png；图片即头像；tEXt 关键字 kaku_persona = base64(UTF-8 JSON)
 //   { format: 'kaku-persona', version: 1, name, description, descriptor, sourceKey, kakuId, exportedAt }
-// 依据 TauriTavern 提交 85dc990 的源码，详见卡库仓库 docs/TAURITAVERN_ADAPTATION.md 第 5 节。
+// 依据 TauriTavern 提交 342b448 的源码，详见卡库仓库 docs/TAURITAVERN_ADAPTATION.md 第 5 节。
 import { saveSettings, saveSettingsDebounced, getRequestHeaders } from '../../../../script.js';
 import { power_user } from '../../../power-user.js';
 import { getUserAvatars } from '../../../personas.js';
@@ -11,13 +11,12 @@ import { extension_settings } from '../../../extensions.js';
 const EXT = 'kakuSync';
 const BRIDGE_KEY = '__TAURITAVERN_NATIVE_SHARE__';
 const FILE_PREFIX = 'kaku_persona_';
-const SHARE_DIR_NAME = 'share-target-imports';
 const BATCH_DELAY_MS = 800;
 const MAX_PROCESSED = 500;
 const DEFAULT_DESCRIPTOR = { description: '', position: 0, depth: 2, role: 0, lorebook: '', title: '' };
 
 const log = (...a) => console.log('[kaku-sync]', ...a);
-const tauri = () => window.__TAURI__;
+const ttCards = () => window.__TAURITAVERN__?.api?.characterCards;
 
 function settings() {
     if (!extension_settings[EXT] || typeof extension_settings[EXT] !== 'object') extension_settings[EXT] = {};
@@ -34,8 +33,6 @@ function markProcessed(names) {
     saveSettingsDebounced();
 }
 
-function baseName(path) { return String(path || '').split(/[\\/]/).pop() || ''; }
-function dirName(path) { const p = String(path || ''); const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')); return i > 0 ? p.slice(0, i) : ''; }
 function looksLikeKaku(fileName) { return String(fileName || '').toLowerCase().startsWith(FILE_PREFIX); }
 
 // ── PNG 解析 ──
@@ -66,14 +63,16 @@ function readKakuChunk(bytes) {
     return null;
 }
 
-async function readSharedFile(path, fileName) {
-    const url = tauri().core.convertFileSrc(path, 'asset');
-    const res = await fetch(url);
-    if (!res.ok) throw new Error('读取分享文件失败 HTTP ' + res.status);
-    const buf = await res.arrayBuffer();
-    const meta = readKakuChunk(new Uint8Array(buf));
-    if (!meta) return null;
-    return { path, fileName: fileName || baseName(path), meta, blob: new Blob([buf], { type: 'image/png' }) };
+// 领取分享 ID → 读字节 → 解析 kaku_persona 块
+// 领取 ID 是一次性操作（SharedUriRegistry.take 会 remove）；读文件不会删文件。
+async function stageAndRead(id, name) {
+    const staged = await ttCards().stageSharedFile(id, name);
+    // plugin:fs|read_file 要求 fs:default 权限允许 $APPCACHE/**（TT 已授权）
+    const bytes = new Uint8Array(
+        await window.__TAURI__.core.invoke('plugin:fs|read_file', { path: staged.path })
+    );
+    const meta = readKakuChunk(bytes);
+    return { staged, bytes, meta };
 }
 
 // ── 收集与批量弹窗 ──
@@ -81,13 +80,11 @@ let pending = [];
 let pendingNames = new Set();
 let batchTimer = null;
 let dialogOpen = false;
-let coldStartBatch = false;
 
-function queueItem(item, { coldStart = false } = {}) {
+function queueItem(item) {
     if (pendingNames.has(item.fileName)) return;
     pendingNames.add(item.fileName);
     pending.push(item);
-    if (coldStart) coldStartBatch = true;
     clearTimeout(batchTimer);
     batchTimer = setTimeout(flushBatch, BATCH_DELAY_MS);
 }
@@ -96,9 +93,8 @@ async function flushBatch() {
     if (dialogOpen) { batchTimer = setTimeout(flushBatch, BATCH_DELAY_MS); return; }
     if (!pending.length) return;
     const items = pending; pending = []; pendingNames = new Set();
-    const coldStart = coldStartBatch; coldStartBatch = false;
     dialogOpen = true;
-    try { await showImportDialog(items, coldStart); }
+    try { await showImportDialog(items); }
     catch (e) { console.error('[kaku-sync]', e); toastr.error(String(e?.message || e), '克克卡库同步'); }
     finally { dialogOpen = false; markProcessed(items.map(x => x.fileName)); }
 }
@@ -110,12 +106,12 @@ function findSameName(name) {
     return '';
 }
 
-async function showImportDialog(items, coldStart) {
+async function showImportDialog(items) {
     const root = document.createElement('div');
     root.className = 'kaku-sync-dialog';
     const urls = [];
     let html = `<h3>来自克克卡库的 User 设定（${items.length}）</h3>`;
-    if (coldStart) html += '<p class="kaku-sync-note">如果刚才 TauriTavern 提示角色导入失败，那是同一个文件，可以忽略。</p>';
+    html += '<p class="kaku-sync-note">如果 TauriTavern 刚刚提示角色导入失败，那是同一个文件，可以忽略。</p>';
     html += '<p class="kaku-sync-note">选择每一项的处理方式，然后点「导入」。</p>';
     items.forEach((it, i) => {
         const m = it.meta;
@@ -202,23 +198,31 @@ async function importItems(items, choices) {
 }
 
 // ── 接管分享桥 ──
+// 注意：分享 ID 一次性（SharedUriRegistry.take 会 remove）。
+// 我们在 bridge.push 里拦截，消耗 ID 并自己读文件；不再调用 original，
+// 防止 TT 官方监听器对同一 ID 重复 stage 而报 "Unknown share"。
+// 若文件名匹配但 PNG 内没有 kaku_persona 数据块，ID 已消耗，只能提示用户重发。
 function installInterceptor() {
     const bridge = window[BRIDGE_KEY];
     if (!bridge || typeof bridge.push !== 'function') return false;
     if (bridge.__kakuSyncPatched) return true;
     const original = bridge.push.bind(bridge);
     bridge.push = function (raw) {
-        const kind = String(raw?.kind || raw?.type || '').toLowerCase();
-        const path = String(raw?.path || '');
-        const fileName = String(raw?.fileName || raw?.name || baseName(path));
-        if (kind !== 'png' || !path || !looksLikeKaku(fileName)) return original(raw);
-        rememberShareDir(path);
-        readSharedFile(path, fileName).then(item => {
-            if (item) queueItem(item);
-            else { log('文件名像卡库人设但没有 kaku_persona 数据，交回官方导入', fileName); original(raw); }
+        const kind = String(raw?.kind || '').toLowerCase();
+        const id = raw?.id;
+        const name = String(raw?.name || '');
+        if (kind !== 'png' || !id || !looksLikeKaku(name)) return original(raw);
+        // 像卡库人设——领取 ID 并读字节，不再交给 TT 官方流程
+        stageAndRead(id, name).then(({ bytes, meta }) => {
+            if (meta) {
+                queueItem({ fileName: name, meta, blob: new Blob([bytes], { type: 'image/png' }) });
+            } else {
+                log('文件名像卡库人设但没有 kaku_persona 数据块', name);
+                toastr.warning(`${name}：没有识别到卡库人设数据，无法导入`, '克克卡库同步');
+            }
         }).catch(e => {
-            console.error('[kaku-sync] 读取失败，交回官方导入', e);
-            original(raw);
+            console.error('[kaku-sync] 读取失败', e);
+            toastr.error(`读取 ${name} 失败：${e?.message || e}`, '克克卡库同步');
         });
         return true;
     };
@@ -227,68 +231,28 @@ function installInterceptor() {
     return true;
 }
 
-function rememberShareDir(path) {
-    const dir = dirName(path);
-    if (dir && settings().shareDir !== dir) { settings().shareDir = dir; saveSettingsDebounced(); }
-}
-
-// ── 冷启动兜底：扫描 TT 的分享缓存目录 ──
-async function shareDirCandidates() {
-    const list = [];
-    if (settings().shareDir) list.push(settings().shareDir);
-    try {
-        const cache = await tauri().path.appCacheDir();
-        if (cache) list.push(cache.replace(/[\\/]+$/, '') + '/' + SHARE_DIR_NAME);
-    } catch (e) { log('取 appCacheDir 失败', e); }
-    return [...new Set(list)];
-}
-
-async function scanShareDir({ manual = false } = {}) {
-    const dirs = await shareDirCandidates();
-    let found = 0, lastError = '';
-    for (const dir of dirs) {
-        let entries;
-        try { entries = await tauri().core.invoke('plugin:fs|read_dir', { path: dir, options: {} }); }
-        catch (e) { lastError = String(e?.message || e); log('读目录失败', dir, lastError); continue; }
-        for (const entry of entries || []) {
-            const name = String(entry?.name || '');
-            if (!looksLikeKaku(name) || !name.toLowerCase().endsWith('.png') || entry?.isDirectory) continue;
-            if (!manual && isProcessed(name)) continue;
-            try {
-                const item = await readSharedFile(dir + '/' + name, name);
-                if (item) { queueItem(item, { coldStart: !manual }); found++; }
-            } catch (e) { log('读取失败', name, e); }
-        }
-        break; // 读到一个目录就够了
-    }
-    return { found, lastError, dirs };
-}
-
-// ── 扩展设置面板（手动检查入口） ──
+// ── 扩展设置面板 ──
+// 冷启动场景（TT 被分享唤醒时）：SharedUriRegistry 是内存结构，重启后 ID 丢失，
+// share-target-imports/ 也不再落盘，无法扫描恢复。
+// 建议：先打开 TT 再从卡库发送。若已冷启动且弹窗未出现，请从卡库重新发送。
 function addSettingsPanel() {
     const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (!host || document.getElementById('kaku_sync_settings')) return;
     const el = document.createElement('div');
     el.id = 'kaku_sync_settings';
     el.className = 'kaku-sync-settings';
-    el.innerHTML = `<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>克克卡库同步</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div><div class="inline-drawer-content"><p>在卡库里把 User 设定「发送到 TauriTavern」，这里会自动弹窗导入。没弹出时可以手动检查。</p><div class="menu_button" id="kaku_sync_scan">检查卡库发来的 User 设定</div><div class="kaku-sync-status" id="kaku_sync_status"></div></div></div>`;
+    el.innerHTML = `<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>克克卡库同步</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div><div class="inline-drawer-content"><p>在卡库里把 User 设定「发送到 TauriTavern」，这里会自动弹窗导入。</p><p class="kaku-sync-note">建议先打开 TauriTavern 再从卡库发送。若没有弹窗，请从卡库重新发送一次。</p><div class="kaku-sync-status" id="kaku_sync_status"></div></div></div>`;
     host.appendChild(el);
-    el.querySelector('#kaku_sync_scan').addEventListener('click', async () => {
-        const status = el.querySelector('#kaku_sync_status');
-        status.textContent = '检查中…';
-        const r = await scanShareDir({ manual: true });
-        status.textContent = r.found ? `找到 ${r.found} 个，正在弹窗` : r.lastError ? `读取分享目录失败：${r.lastError}\n目录：${r.dirs.join('；')}` : '没有找到卡库发来的 User 设定';
-    });
 }
 
 // ── 启动 ──
 (function init() {
-    if (!tauri()?.core?.convertFileSrc) { log('不是 TauriTavern 环境，扩展不启用'); return; }
+    if (!ttCards()?.stageSharedFile) { log('不是 TauriTavern 环境，扩展不启用'); return; }
     if (!installInterceptor()) {
         // 分享桥理论上早于扩展安装；保险起见再试几次
         let tries = 0;
         const timer = setInterval(() => { if (installInterceptor() || ++tries > 20) clearInterval(timer); }, 500);
     }
     addSettingsPanel();
-    setTimeout(() => { scanShareDir().catch(e => log('启动扫描失败', e)); }, 1500);
+    log('扩展已启动（TauriTavern 342b448+）');
 })();

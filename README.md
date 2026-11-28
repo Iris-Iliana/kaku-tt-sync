@@ -24,4 +24,6 @@ TauriTavern 没在后台运行时，系统会重新启动它。这时 TauriTaver
 - 冷启动兜底：加载后扫描应用缓存的 `share-target-imports/` 目录，处理过的文件名记在扩展设置里。
 - 写入方式与 TauriTavern 自己的人设管理一致：`/api/avatars/upload` 上传头像，修改 `power_user.personas` / `persona_descriptions`，调用 `saveSettings()`。覆盖已有人设时保留它的角色锁定关系（`connections`）。
 
-文件格式见克克卡库仓库 `docs/TAURITAVERN_ADAPTATION.md` 第 5 节。基于 TauriTavern 提交 `85dc990` 的源码编写；包装 `push` 依赖 TauriTavern 的内部实现，上游改动后可能需要更新。
+文件格式见克克卡库仓库 `docs/TAURITAVERN_ADAPTATION.md` 第 5 节。基于 TauriTavern 提交 `342b448` 的源码编写；包装 `push` 依赖 TauriTavern 的内部实现，上游改动后可能需要更新。
+
+冷启动注意：TauriTavern 被分享唤醒时，分享 ID 只存在于当前进程内存，重启后丢失；无法从磁盘恢复。建议先打开 TauriTavern 再从卡库发送；若没有弹窗，从卡库重新发送即可。
